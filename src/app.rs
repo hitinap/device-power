@@ -13,8 +13,12 @@ use crate::model::{BatteryState, Device};
 use crate::platform;
 use crate::tray::{self, TrayAction};
 
-const BACKGROUND: Color32 = Color32::from_rgba_unmultiplied_const(20, 24, 32, 226);
-const CARD: Color32 = Color32::from_rgba_unmultiplied_const(39, 46, 60, 218);
+fn background_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(20, 24, 32, 226)
+}
+fn card_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(39, 46, 60, 218)
+}
 const TEXT_MAIN: Color32 = Color32::from_rgb(238, 241, 247);
 const TEXT_MUTED: Color32 = Color32::from_rgb(145, 154, 171);
 const ACCENT: Color32 = Color32::from_rgb(91, 135, 255);
@@ -30,6 +34,7 @@ pub struct DevicePowerApp {
     visible: bool,
     quitting: bool,
     last_shown: Option<Instant>,
+    popup_animation: Option<(Instant, egui::Pos2, egui::Pos2)>,
     last_scan: Option<Instant>,
     tray_error: Option<String>,
 }
@@ -69,6 +74,7 @@ impl DevicePowerApp {
             visible,
             quitting: false,
             last_shown: if visible { Some(Instant::now()) } else { None },
+            popup_animation: None,
             last_scan: None,
             tray_error,
         }
@@ -85,7 +91,10 @@ impl DevicePowerApp {
                 TrayAction::ToggleWindow { tray_rect } => {
                     self.visible = !self.visible;
                     if self.visible {
-                        self.position_popup(ctx, tray_rect);
+                        let target = self.popup_position(ctx, tray_rect);
+                        let start = target + egui::vec2(0.0, 10.0);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(start));
+                        self.popup_animation = Some((Instant::now(), start, target));
                         self.last_shown = Some(Instant::now());
                     }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.visible));
@@ -106,9 +115,9 @@ impl DevicePowerApp {
         }
     }
 
-    // Open like the Windows calendar flyout: right-aligned to the monitor work area
-    // and sitting immediately above the taskbar, rather than beside the tray icon.
-    fn position_popup(&self, ctx: &egui::Context, tray_rect: [f64; 4]) {
+    // Match the Windows calendar flyout placement, but return the final position
+    // so the popup can animate into place with a subtle upward motion.
+    fn popup_position(&self, ctx: &egui::Context, tray_rect: [f64; 4]) -> egui::Pos2 {
         let [tray_x, tray_y, _, _] = tray_rect;
         let scale = ctx.pixels_per_point() as f64;
         let popup_width = 390.0 * scale;
@@ -117,9 +126,7 @@ impl DevicePowerApp {
             .unwrap_or((0, 0, (tray_x + popup_width) as i32, (tray_y + popup_height) as i32));
         let x = (work_right as f64 - popup_width).max(work_left as f64);
         let y = (work_bottom as f64 - popup_height).max(work_top as f64);
-        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-            egui::pos2((x / scale) as f32, (y / scale) as f32),
-        ));
+        egui::pos2((x / scale) as f32, (y / scale) as f32)
     }
 
     fn render_header(&mut self, ui: &mut egui::Ui) {
@@ -155,7 +162,7 @@ impl DevicePowerApp {
 
     fn render_device(&self, ui: &mut egui::Ui, device: &Device) {
         egui::Frame::group(ui.style())
-            .fill(CARD)
+            .fill(card_color())
             .stroke(Stroke::new(1.0, Color32::from_rgb(42, 49, 63)))
             .inner_margin(egui::Margin::same(13))
             .show(ui, |ui| {
@@ -256,6 +263,18 @@ impl eframe::App for DevicePowerApp {
             self.visible = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+        // A short 150 ms slide-up gives the flyout a restrained native-Windows
+        // feel. Position is animated in logical points and remains DPI-aware.
+        if let Some((started, from, to)) = self.popup_animation {
+            let progress = (started.elapsed().as_secs_f32() / 0.15).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - progress).powi(3);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(from.lerp(to, eased)));
+            if progress >= 1.0 {
+                self.popup_animation = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
         // eframe continues to call logic while the root window is hidden if a
         // repaint is requested. This keeps tray clicks and background scans alive.
         ctx.request_repaint_after(Duration::from_secs(2));
@@ -270,7 +289,7 @@ impl eframe::App for DevicePowerApp {
         }
 
         egui::Frame::new()
-            .fill(BACKGROUND)
+            .fill(background_color())
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
                 self.render_header(ui);
@@ -347,10 +366,10 @@ fn monitor_work_area(_x: f64, _y: f64) -> Option<(i32, i32, i32, i32)> { None }
 
 fn configure_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BACKGROUND;
-    visuals.window_fill = BACKGROUND;
+    visuals.panel_fill = background_color();
+    visuals.window_fill = background_color();
     visuals.override_text_color = Some(TEXT_MAIN);
-    visuals.widgets.noninteractive.bg_fill = CARD;
+    visuals.widgets.noninteractive.bg_fill = card_color();
     visuals.widgets.inactive.bg_fill = Color32::from_rgb(34, 41, 54);
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 61, 84);
     visuals.widgets.active.bg_fill = Color32::from_rgb(54, 83, 145);
@@ -380,4 +399,3 @@ fn start_device_monitor(
         }
     });
 }
-
