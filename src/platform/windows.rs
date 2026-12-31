@@ -181,19 +181,48 @@ fn enumerate_pnp_devices(hid_bus_map: &HashMap<(u16, u16), ConnectionKind>) -> V
     // nodes rather than BTHENUM/BTHLE nodes. Link them to the Bluetooth
     // peripheral by the shared ContainerId so unrelated speakers are excluded.
     let mut bluetooth_containers = HashSet::new();
+    let mut headset_containers = HashSet::new();
     for id in &ids {
-        let upper = id.to_ascii_uppercase();
+        let upper = id.to_uppercase();
+
         if upper.starts_with("BTHLE\\") || upper.starts_with("BTHENUM\\") {
             if let Some(node) = locate_dev_node(id) {
-                if let Some(container) = read_guid_property(node, &PKEY_DEVICE_CONTAINER_ID) {
+                if let Some(container) =
+                    read_guid_property(node, &PKEY_DEVICE_CONTAINER_ID)
+                {
                     bluetooth_containers.insert(container);
+                }
+            }
+        }
+
+        // Запоминаем ContainerId Bluetooth-устройств,
+        // у которых Windows обнаружила аудиовыход.
+        if upper.starts_with("SWD\\MMDEVAPI\\") {
+            if let Some(node) = locate_dev_node(id) {
+                let categories =
+                    read_string_list_property(node, &PKEY_DEVICE_CONTAINER_CATEGORY);
+
+                let name = read_string_property(node, &PKEY_DEVICE_NAME)
+                    .unwrap_or_default();
+
+                let kind = kind_from_categories(&categories)
+                    .or_else(|| kind_from_name(&name));
+
+                if kind == Some(DeviceKind::Headset) {
+                    if let Some(container) =
+                        read_guid_property(node, &PKEY_DEVICE_CONTAINER_ID)
+                    {
+                        if bluetooth_containers.contains(&container) {
+                            headset_containers.insert(container);
+                        }
+                    }
                 }
             }
         }
     }
 
     for id in ids {
-        let upper = id.to_ascii_uppercase();
+        let upper = id.to_uppercase();
         let is_bluetooth = upper.starts_with("BTHLE\\") || upper.starts_with("BTHENUM\\");
         let is_usb = upper.starts_with("USB\\");
         let is_hid = upper.starts_with("HID\\");
@@ -244,7 +273,23 @@ fn enumerate_pnp_devices(hid_bus_map: &HashMap<(u16, u16), ConnectionKind>) -> V
         let categories = read_string_list_property(dev_node, &PKEY_DEVICE_CONTAINER_CATEGORY);
         let battery_level = read_byte_property(dev_node, &PKEY_BLUETOOTH_BATTERY_LEVEL)
             .filter(|value| *value <= 100);
-        let kind = kind_from_categories(&categories).or_else(|| kind_from_name(&name));
+        let container = endpoint_container
+            .or_else(|| read_guid_property(dev_node, &PKEY_DEVICE_CONTAINER_ID));
+
+        let kind = kind_from_categories(&categories)
+            .or_else(|| kind_from_name(&name))
+            .or_else(|| {
+                if is_bluetooth
+                    && container
+                        .as_ref()
+                        .is_some_and(|id| headset_containers.contains(id))
+                {
+                    Some(DeviceKind::Headset)
+                } else {
+                    None
+                }
+            });
+
         let Some(kind) = kind else {
             continue;
         };
@@ -253,8 +298,7 @@ fn enumerate_pnp_devices(hid_bus_map: &HashMap<(u16, u16), ConnectionKind>) -> V
             .map(BatteryState::Level)
             .unwrap_or_else(|| state_without_report(&name, connection));
 
-        let address = read_string_property(dev_node, &PKEY_DEVICE_ADDRESS);
-        let container = endpoint_container.or_else(|| read_guid_property(dev_node, &PKEY_DEVICE_CONTAINER_ID));
+        let address = read_string_property(dev_node, &PKEY_DEVICE_ADDRESS);;
         let group_key = container
             .clone()
             .or_else(|| address.clone().map(|value| format!("bt:{value}")))
@@ -292,7 +336,7 @@ fn enumerate_pnp_devices(hid_bus_map: &HashMap<(u16, u16), ConnectionKind>) -> V
             id: record
                 .container
                 .or(record.address.map(|value| format!("bt:{value}")))
-                .unwrap_or_else(|| format!("pnp:{}", record.id.to_ascii_uppercase())),
+                .unwrap_or_else(|| format!("pnp:{}", record.id.to_uppercase())),
             name: record.name,
             kind: record.kind,
             connection: record.connection,
