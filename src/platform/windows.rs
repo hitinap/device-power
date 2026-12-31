@@ -316,7 +316,7 @@ fn deduplicate_devices(devices: &mut Vec<Device>) {
     // Sorting first makes the preferred classification deterministic.
     devices.retain(|device| {
         let name = device.name.trim();
-        !name.is_empty() && !name.to_ascii_lowercase().starts_with("unknown ")
+        !name.is_empty() && !name.to_lowercase().starts_with("unknown ")
     });
     devices.sort_by(|a, b| {
         normalize_name(&a.name)
@@ -532,7 +532,7 @@ fn read_guid_property(dev_node: u32, key: &DevPropKey) -> Option<String> {
 
 fn kind_from_categories(categories: &[String]) -> Option<DeviceKind> {
     for category in categories {
-        let category = category.to_ascii_lowercase();
+        let category = category.to_lowercase();
         if category.starts_with("input.mouse") {
             return Some(DeviceKind::Mouse);
         }
@@ -553,7 +553,7 @@ fn kind_from_categories(categories: &[String]) -> Option<DeviceKind> {
 }
 
 fn kind_from_name(name: &str) -> Option<DeviceKind> {
-    let name = name.to_ascii_lowercase();
+    let name = name.to_lowercase();
     if name.contains("mouse") || name.contains("мыш") || name.contains("trackpad") {
         Some(DeviceKind::Mouse)
     } else if name.contains("keyboard") || name.contains("клавиат") {
@@ -588,7 +588,7 @@ fn state_without_report(name: &str, connection: ConnectionKind) -> BatteryState 
 }
 
 fn looks_explicitly_wired(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let name = name.to_lowercase();
     [
         "wired",
         "corded",
