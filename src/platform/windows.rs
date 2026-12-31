@@ -177,16 +177,46 @@ fn enumerate_pnp_devices(hid_bus_map: &HashMap<(u16, u16), ConnectionKind>) -> V
 
     let mut grouped: HashMap<String, PnpRecord> = HashMap::new();
 
+    // Bluetooth audio endpoints are often exposed by Windows as SWD\MMDEVAPI
+    // nodes rather than BTHENUM/BTHLE nodes. Link them to the Bluetooth
+    // peripheral by the shared ContainerId so unrelated speakers are excluded.
+    let mut bluetooth_containers = HashSet::new();
+    for id in &ids {
+        let upper = id.to_ascii_uppercase();
+        if upper.starts_with("BTHLE\\") || upper.starts_with("BTHENUM\\") {
+            if let Some(node) = locate_dev_node(id) {
+                if let Some(container) = read_guid_property(node, &PKEY_DEVICE_CONTAINER_ID) {
+                    bluetooth_containers.insert(container);
+                }
+            }
+        }
+    }
+
     for id in ids {
         let upper = id.to_ascii_uppercase();
         let is_bluetooth = upper.starts_with("BTHLE\\") || upper.starts_with("BTHENUM\\");
         let is_usb = upper.starts_with("USB\\");
         let is_hid = upper.starts_with("HID\\");
-        if !(is_bluetooth || is_usb || is_hid) {
+        let is_audio_endpoint = upper.starts_with("SWD\\MMDEVAPI\\");
+        if !(is_bluetooth || is_usb || is_hid || is_audio_endpoint) {
             continue;
         }
 
-        let connection = if is_bluetooth {
+        let Some(dev_node) = locate_dev_node(&id) else {
+            continue;
+        };
+        let endpoint_container = if is_audio_endpoint {
+            read_guid_property(dev_node, &PKEY_DEVICE_CONTAINER_ID)
+        } else {
+            None
+        };
+        let is_bluetooth_audio_endpoint = is_audio_endpoint
+            && endpoint_container.as_ref().is_some_and(|id| bluetooth_containers.contains(id));
+        if is_audio_endpoint && !is_bluetooth_audio_endpoint {
+            continue;
+        }
+
+        let connection = if is_bluetooth || is_bluetooth_audio_endpoint {
             ConnectionKind::Bluetooth
         } else if is_usb {
             ConnectionKind::Usb
@@ -197,11 +227,10 @@ fn enumerate_pnp_devices(hid_bus_map: &HashMap<(u16, u16), ConnectionKind>) -> V
         if connection == ConnectionKind::Other {
             continue;
         }
-
-        let Some(dev_node) = locate_dev_node(&id) else {
-            continue;
-        };
-        if !is_devnode_connected(dev_node) {
+        // The global present-device list already excludes unplugged nodes.
+        // Some Windows audio endpoint nodes do not report DN_STARTED even
+        // while their associated Bluetooth device is connected.
+        if !is_audio_endpoint && !is_devnode_connected(dev_node) {
             continue;
         }
 
@@ -225,7 +254,7 @@ fn enumerate_pnp_devices(hid_bus_map: &HashMap<(u16, u16), ConnectionKind>) -> V
             .unwrap_or_else(|| state_without_report(&name, connection));
 
         let address = read_string_property(dev_node, &PKEY_DEVICE_ADDRESS);
-        let container = read_guid_property(dev_node, &PKEY_DEVICE_CONTAINER_ID);
+        let container = endpoint_container.or_else(|| read_guid_property(dev_node, &PKEY_DEVICE_CONTAINER_ID));
         let group_key = container
             .clone()
             .or_else(|| address.clone().map(|value| format!("bt:{value}")))
@@ -531,9 +560,14 @@ fn kind_from_name(name: &str) -> Option<DeviceKind> {
         Some(DeviceKind::Keyboard)
     } else if name.contains("headset")
         || name.contains("headphone")
+        || name.contains("headphones")
+        || name.contains("earphone")
         || name.contains("earbuds")
         || name.contains("airpods")
+        || name.contains("bluetooth audio")
         || name.contains("науш")
+        || name.contains("гарнитур")
+        || name.contains("слушал")
     {
         Some(DeviceKind::Headset)
     } else if name.contains("gamepad") || name.contains("controller") || name.contains("геймпад") {
