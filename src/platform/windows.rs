@@ -3,6 +3,11 @@ use hidapi::{BusType, HidApi};
 
 use crate::model::{BatteryState, ConnectionKind, Device, DeviceKind};
 
+// Logging
+use std::fmt::Write as FmtWrite;
+use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 const CR_SUCCESS: u32 = 0;
 const CM_GETIDLIST_FILTER_PRESENT: u32 = 0x0000_0100;
 const DN_STARTED: u32 = 0x0000_0008;
@@ -61,10 +66,10 @@ const PKEY_DEVICE_ADDRESS: DevPropKey = DevPropKey {
 
 const PKEY_DEVICE_CONTAINER_ID: DevPropKey = DevPropKey {
     fmtid: Guid {
-        data1: 0x78C3_4FC8,
-        data2: 0x104A,
-        data3: 0x4ACA,
-        data4: [0x9E, 0xA4, 0x52, 0x4D, 0x52, 0x96, 0xE5, 0x7],
+        data1: 0x8C7E_D206,
+        data2: 0x3F8A,
+        data3: 0x4827,
+        data4: [0xB3, 0xAB, 0xAE, 0x9E, 0x1F, 0xAE, 0xFC, 0x6C],
     },
     pid: 2,
 };
@@ -74,7 +79,7 @@ const PKEY_DEVICE_CONTAINER_CATEGORY: DevPropKey = DevPropKey {
         data1: 0x78C3_4FC8,
         data2: 0x104A,
         data3: 0x4ACA,
-        data4: [0x9E, 0xA4, 0x52, 0x4D, 0x52, 0x96, 0xE5, 0x7],
+        data4: [0x9E, 0xA4, 0x52, 0x4D, 0x52, 0x99, 0x6E, 0x57],
     },
     pid: 90,
 };
@@ -169,80 +174,146 @@ fn read_hid_bus_map() -> HashMap<(u16, u16), ConnectionKind> {
     map
 }
 
-fn enumerate_pnp_devices(hid_bus_map: &HashMap<(u16, u16), ConnectionKind>) -> Vec<Device> {
-    let ids = match present_device_ids() {
-        Some(ids) => ids,
-        None => return Vec::new(),
+// Logging func
+fn save_scan_log(log: &str) {
+    let path = std::env::temp_dir().join("device-power-debug.log");
+
+    if let Err(error) = fs::write(&path, log) {
+        eprintln!("Device Power: cannot write debug log: {error}");
+    }
+}
+
+fn enumerate_pnp_devices(
+    hid_bus_map: &HashMap<(u16, u16), ConnectionKind>,
+) -> Vec<Device> {
+    let mut log = String::new();
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let _ = writeln!(log, "=== Device Power scan: {timestamp} ===");
+
+    let Some(ids) = present_device_ids() else {
+        let _ = writeln!(log, "ERROR: present_device_ids() returned None");
+        save_scan_log(&log);
+        return Vec::new();
     };
+
+    let _ = writeln!(log, "Present PnP devices: {}", ids.len());
 
     let mut grouped: HashMap<String, PnpRecord> = HashMap::new();
 
-    // Bluetooth audio endpoints are often exposed by Windows as SWD\MMDEVAPI
-    // nodes rather than BTHENUM/BTHLE nodes. Link them to the Bluetooth
-    // peripheral by the shared ContainerId so unrelated speakers are excluded.
+    // Pass 1: collect Bluetooth ContainerIds.
     let mut bluetooth_containers = HashSet::new();
-    let mut headset_containers = HashSet::new();
+    let mut battery_by_container: HashMap<String, u8> = HashMap::new();
+
     for id in &ids {
-        let upper = id.to_uppercase();
+        let upper = id.to_ascii_uppercase();
 
         if upper.starts_with("BTHLE\\") || upper.starts_with("BTHENUM\\") {
+            let Some(node) = locate_dev_node(id) else {
+                let _ = writeln!(log, "[CONTAINER] LOCATE FAILED: {id}");
+                continue;
+            };
+
             if let Some(node) = locate_dev_node(id) {
                 if let Some(container) =
                     read_guid_property(node, &PKEY_DEVICE_CONTAINER_ID)
                 {
-                    bluetooth_containers.insert(container);
+                    bluetooth_containers.insert(container.clone());
+
+                    if let Some(level) =
+                        read_byte_property(node, &PKEY_BLUETOOTH_BATTERY_LEVEL)
+                            .filter(|value| *value <= 100)
+                    {
+                        battery_by_container
+                            .entry(container)
+                            .or_insert(level);
+                    }
                 }
             }
-        }
 
-        // Запоминаем ContainerId Bluetooth-устройств,
-        // у которых Windows обнаружила аудиовыход.
-        if upper.starts_with("SWD\\MMDEVAPI\\") {
-            if let Some(node) = locate_dev_node(id) {
-                let categories =
-                    read_string_list_property(node, &PKEY_DEVICE_CONTAINER_CATEGORY);
-
-                let name = read_string_property(node, &PKEY_DEVICE_NAME)
-                    .unwrap_or_default();
-
-                let kind = kind_from_categories(&categories)
-                    .or_else(|| kind_from_name(&name));
-
-                if kind == Some(DeviceKind::Headset) {
-                    if let Some(container) =
-                        read_guid_property(node, &PKEY_DEVICE_CONTAINER_ID)
-                    {
-                        if bluetooth_containers.contains(&container) {
-                            headset_containers.insert(container);
-                        }
-                    }
+            match read_guid_property(node, &PKEY_DEVICE_CONTAINER_ID) {
+                Some(container) => {
+                    let _ = writeln!(
+                        log,
+                        "[CONTAINER] {id} -> {container}"
+                    );
+                    bluetooth_containers.insert(container);
+                }
+                None => {
+                    let _ = writeln!(
+                        log,
+                        "[CONTAINER] NO CONTAINER ID: {id}"
+                    );
                 }
             }
         }
     }
 
+    let _ = writeln!(
+        log,
+        "Bluetooth containers found: {}",
+        bluetooth_containers.len()
+    );
+
+    // Pass 2: enumerate devices.
     for id in ids {
-        let upper = id.to_uppercase();
-        let is_bluetooth = upper.starts_with("BTHLE\\") || upper.starts_with("BTHENUM\\");
+        let upper = id.to_ascii_uppercase();
+
+        let is_bluetooth =
+            upper.starts_with("BTHLE\\") || upper.starts_with("BTHENUM\\");
         let is_usb = upper.starts_with("USB\\");
         let is_hid = upper.starts_with("HID\\");
         let is_audio_endpoint = upper.starts_with("SWD\\MMDEVAPI\\");
+
         if !(is_bluetooth || is_usb || is_hid || is_audio_endpoint) {
             continue;
         }
 
+        let is_relevant = is_bluetooth || is_audio_endpoint;
+
+        if is_relevant {
+            let _ = writeln!(log, "\n[DEVICE] {id}");
+        }
+
+        macro_rules! reject {
+            ($reason:expr) => {{
+                if is_relevant {
+                    let _ = writeln!(log, "  REJECTED: {}", $reason);
+                }
+                continue;
+            }};
+        }
+
         let Some(dev_node) = locate_dev_node(&id) else {
-            continue;
+            reject!("CM_Locate_DevNodeW failed");
         };
+
         let endpoint_container = if is_audio_endpoint {
             read_guid_property(dev_node, &PKEY_DEVICE_CONTAINER_ID)
         } else {
             None
         };
-        let is_bluetooth_audio_endpoint = is_audio_endpoint
-            && endpoint_container.as_ref().is_some_and(|id| bluetooth_containers.contains(id));
+
+        if is_relevant {
+            let _ = writeln!(
+                log,
+                "  Endpoint ContainerId: {:?}",
+                endpoint_container
+            );
+        }
+
+        let is_bluetooth_audio_endpoint =
+            is_audio_endpoint
+                && endpoint_container
+                    .as_ref()
+                    .is_some_and(|id| bluetooth_containers.contains(id));
+
         if is_audio_endpoint && !is_bluetooth_audio_endpoint {
-            continue;
+            reject!("Audio endpoint has no matching Bluetooth ContainerId");
         }
 
         let connection = if is_bluetooth || is_bluetooth_audio_endpoint {
@@ -250,59 +321,76 @@ fn enumerate_pnp_devices(hid_bus_map: &HashMap<(u16, u16), ConnectionKind>) -> V
         } else if is_usb {
             ConnectionKind::Usb
         } else {
-            hid_bus_for_pnp_id(&upper, hid_bus_map).unwrap_or(ConnectionKind::Other)
+            hid_bus_for_pnp_id(&upper, hid_bus_map)
+                .unwrap_or(ConnectionKind::Other)
         };
+
+        if is_relevant {
+            let _ = writeln!(log, "  Connection: {:?}", connection);
+        }
 
         if connection == ConnectionKind::Other {
-            continue;
-        }
-        // The global present-device list already excludes unplugged nodes.
-        // Some Windows audio endpoint nodes do not report DN_STARTED even
-        // while their associated Bluetooth device is connected.
-        if !is_audio_endpoint && !is_devnode_connected(dev_node) {
-            continue;
+            reject!("ConnectionKind::Other");
         }
 
-        let Some(name) = read_string_property(dev_node, &PKEY_DEVICE_NAME)
+        if !is_audio_endpoint && !is_devnode_connected(dev_node) {
+            reject!("is_devnode_connected() returned false");
+        }
+
+        let name = match read_string_property(dev_node, &PKEY_DEVICE_NAME)
             .filter(|value| !value.trim().is_empty())
-        else {
-            // Device-instance IDs are not user-facing names. Do not expose
-            // anonymous/stale-looking PnP nodes as real peripherals.
-            continue;
+        {
+            Some(name) => name,
+            None => reject!("PKEY_DEVICE_NAME unavailable or empty"),
         };
-        let categories = read_string_list_property(dev_node, &PKEY_DEVICE_CONTAINER_CATEGORY);
-        let battery_level = read_byte_property(dev_node, &PKEY_BLUETOOTH_BATTERY_LEVEL)
-            .filter(|value| *value <= 100);
+
+        let categories =
+            read_string_list_property(dev_node, &PKEY_DEVICE_CONTAINER_CATEGORY);
+
         let container = endpoint_container
             .or_else(|| read_guid_property(dev_node, &PKEY_DEVICE_CONTAINER_ID));
 
+        let battery_level = read_byte_property(
+            dev_node,
+            &PKEY_BLUETOOTH_BATTERY_LEVEL,
+        )
+        .filter(|value| *value <= 100)
+        .or_else(|| {
+            container
+                .as_ref()
+                .and_then(|id| battery_by_container.get(id).copied())
+        });
+
+        let address = read_string_property(dev_node, &PKEY_DEVICE_ADDRESS);
+
         let kind = kind_from_categories(&categories)
-            .or_else(|| kind_from_name(&name))
-            .or_else(|| {
-                if is_bluetooth
-                    && container
-                        .as_ref()
-                        .is_some_and(|id| headset_containers.contains(id))
-                {
-                    Some(DeviceKind::Headset)
-                } else {
-                    None
-                }
-            });
+            .or_else(|| kind_from_name(&name));
+
+        if is_relevant {
+            let _ = writeln!(log, "  Name: {name}");
+            let _ = writeln!(log, "  Categories: {:?}", categories);
+            let _ = writeln!(log, "  Battery: {:?}", battery_level);
+            let _ = writeln!(log, "  Detected kind: {:?}", kind);
+        }
 
         let Some(kind) = kind else {
-            continue;
+            reject!("DeviceKind could not be determined");
         };
 
         let battery = battery_level
             .map(BatteryState::Level)
             .unwrap_or_else(|| state_without_report(&name, connection));
 
-        let address = read_string_property(dev_node, &PKEY_DEVICE_ADDRESS);;
         let group_key = container
             .clone()
             .or_else(|| address.clone().map(|value| format!("bt:{value}")))
             .unwrap_or_else(|| format!("pnp:{}", id.to_ascii_uppercase()));
+
+        if is_relevant {
+            let _ = writeln!(log, "  Container: {:?}", container);
+            let _ = writeln!(log, "  Group key: {group_key}");
+            let _ = writeln!(log, "  ACCEPTED");
+        }
 
         let record = PnpRecord {
             id,
@@ -316,13 +404,20 @@ fn enumerate_pnp_devices(hid_bus_map: &HashMap<(u16, u16), ConnectionKind>) -> V
 
         match grouped.get_mut(&group_key) {
             Some(existing) => {
-                if existing.name.starts_with("Unknown ") && !record.name.starts_with("Unknown ") {
+                if existing.name.starts_with("Unknown ")
+                    && !record.name.starts_with("Unknown ")
+                {
                     existing.name = record.name.clone();
                 }
+
                 if kind_order(record.kind) < kind_order(existing.kind) {
                     existing.kind = record.kind;
                 }
-                existing.battery = merge_battery(existing.battery.clone(), record.battery.clone());
+
+                existing.battery = merge_battery(
+                    existing.battery.clone(),
+                    record.battery.clone(),
+                );
             }
             None => {
                 grouped.insert(group_key, record);
@@ -330,13 +425,32 @@ fn enumerate_pnp_devices(hid_bus_map: &HashMap<(u16, u16), ConnectionKind>) -> V
         }
     }
 
+    let _ = writeln!(log, "\n=== GROUPED DEVICES ===");
+
+    for (key, record) in &grouped {
+        let _ = writeln!(
+            log,
+            "Group: {key} | ID: {} | Name: {} | Kind: {:?} | Connection: {:?}",
+            record.id,
+            record.name,
+            record.kind,
+            record.connection
+        );
+    }
+
+    let _ = writeln!(log, "\n=== END SCAN ===");
+
+    save_scan_log(&log);
+
     grouped
         .into_values()
         .map(|record| Device {
             id: record
                 .container
                 .or(record.address.map(|value| format!("bt:{value}")))
-                .unwrap_or_else(|| format!("pnp:{}", record.id.to_uppercase())),
+                .unwrap_or_else(|| {
+                    format!("pnp:{}", record.id.to_ascii_uppercase())
+                }),
             name: record.name,
             kind: record.kind,
             connection: record.connection,
